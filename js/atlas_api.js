@@ -27,6 +27,7 @@
       const vf = this._id('viewport-frame');
       if (vf) vf.classList.remove('has-active-journey');
       this._syncMobileOverlayState();
+      if (typeof this._syncResetCameraUi === 'function') this._syncResetCameraUi();
     }
 
     selectCustomRouteStop(idx, panCamera = true) {
@@ -51,7 +52,7 @@
         const yFrac = isDesktop ? 0.44 : 0.3;
         this._animateCameraTo({ x: tx - w * xFrac, y: ty - h * yFrac, w, h });
       }
-      this.openGenealogyAt(st.lng, st.lat, st.query || st.name);
+      this._openGenealogy(st.lng, st.lat, st.query || st.name);
       this._renderCustomRouteCard();
     }
 
@@ -287,9 +288,10 @@
         this._resolvePlaceCacheSnapRef = this.snapshots;
       }
       const snapFull = this.snapshots && this.snapshots.s_prc ? 1 : 0;
+      const hasLore = this._isLoreDetailLoaded() ? 1 : 0;
       const hasEn = this._hasEnDict() ? 1 : 0;
       const hasHant = this._hasZhHant() ? 1 : 0;
-      const cacheKey = `${rawInput}\0${targetDyn ? targetDyn.key : ''}\0${targetSnapKey}\0${snapFull}\0${hasEn}\0${hasHant}`;
+      const cacheKey = `${rawInput}\0${targetDyn ? targetDyn.key : ''}\0${targetSnapKey}\0${snapFull}\0${hasLore}\0${hasEn}\0${hasHant}`;
       if (this._resolvePlaceCache.has(cacheKey)) {
         const cached = this._resolvePlaceCache.get(cacheKey);
         return cached ? { ...cached } : null;
@@ -868,7 +870,7 @@
 
     _inspectCoord(cLng, cLat, d, snap, year = this.year) {
       const isEn = this.locale === 'en';
-      const eraHit = this._resolveEraPlaceAt(cLng, cLat, d, snap);
+      const eraHit = this._resolveEraPlaceAt(cLng, cLat, d, snap, undefined, undefined, year);
       const modernProvince = eraHit.modernLoc.inModernChina
         ? isEn
           ? this.trTerm(eraHit.modernLoc.modernTitle)
@@ -1143,8 +1145,9 @@
         this.customRouteStopIdx = -1;
       }
       this.activeCustomRoute = stops;
+      if (typeof this._syncResetCameraUi === 'function') this._syncResetCameraUi();
       if (this.svg && typeof this.svg.querySelectorAll === 'function') {
-        this.svg.querySelectorAll('.cap-breath-ring, .cap-hint-tag').forEach((el) => el.remove());
+        this.svg.querySelectorAll('.cap-breath-ring').forEach((el) => el.remove());
       }
 
       const bounds = this._drawCustomRouteOverlay(stops);
@@ -1205,10 +1208,12 @@
       const personProfiles = person ? this._resolvePersonProfiles(person) : [];
       const personProfile = personProfiles[0] || null;
       const multiState =
-        personProfiles.length >= 2 ? this._buildPersonTracksAndEvents(personProfiles) : null;
+        personProfiles.length >= 2 && typeof this._buildPersonTracksAndEvents === 'function'
+          ? this._buildPersonTracksAndEvents(personProfiles)
+          : null;
       const personEvents = multiState
         ? multiState.events
-        : personProfile
+        : personProfile && typeof this._collectPersonEvents === 'function'
           ? this._collectPersonEvents(personProfile)
           : [];
       const stopIdx =
@@ -1520,25 +1525,47 @@
       const hasEnDict = this._hasEnDict();
       const needsEnDict =
         !hasEnDict && (this.locale === 'en' || (place && /[a-z]/i.test(String(place))));
+      const placeStr = place ? String(place) : '';
+      const yearStr = year !== undefined && year !== null ? String(year) : '';
+      const placeTokens = this._parsePlaceTokens(place, year);
+      const yearList = this._parseYearList(year);
+      const isExactSimplifiedHit = (tok) => {
+        const r = this.resolvePlace(tok.place, tok.year);
+        return Boolean(r && (r.name === tok.place || r.modern === tok.place));
+      };
+      const hasUnresolvedCjkPlace =
+        /[\u4e00-\u9fff]/.test(placeStr) &&
+        (!placeTokens.length || placeTokens.some((tok) => !isExactSimplifiedHit(tok)));
+      const hasUnresolvedCjkYear = /[\u4e00-\u9fff]/.test(yearStr) && !yearList.length;
       const needsZhHant =
         !this._hasZhHant() &&
-        (this.locale === 'zh-tw' ||
-          (place && /[\u4e00-\u9fff]/.test(String(place))) ||
-          (year && /[\u4e00-\u9fff]/.test(String(year))));
+        (this.locale === 'zh-tw' || hasUnresolvedCjkPlace || hasUnresolvedCjkYear);
       const needsLoreDetail = !this._isLoreDetailLoaded();
-      if (!this._fullSnapshotsLoaded || needsEnDict || needsZhHant || needsLoreDetail) {
-        Promise.all([
+      const needsGenealogy =
+        typeof this._isGenealogyLoaded === 'function' && !this._isGenealogyLoaded();
+      const needsPerson =
+        placeTokens.length >= 2 &&
+        typeof this._isPersonLoaded === 'function' &&
+        !this._isPersonLoaded();
+      if (
+        !this._fullSnapshotsLoaded ||
+        needsEnDict ||
+        needsZhHant ||
+        needsLoreDetail ||
+        needsGenealogy ||
+        needsPerson
+      ) {
+        const readyPromise = Promise.all([
           this._fullSnapshotsLoaded ? Promise.resolve() : this._ensureFullSnapshots(),
           needsEnDict ? this._ensureEnglishLocale() : Promise.resolve(),
           needsZhHant ? this._ensureZhHant() : Promise.resolve(),
           needsLoreDetail ? this._ensureLoreDetail() : Promise.resolve(),
-        ]).then(() => {
-          this.locate(opts);
-        });
+          needsGenealogy ? this._ensureGenealogy() : Promise.resolve(),
+          needsPerson ? this._ensurePerson() : Promise.resolve(),
+        ]).then(() => this.locate(opts));
+        if (needsGenealogy || needsPerson) return readyPromise;
       }
       this.stopAutoplay();
-      const placeTokens = this._parsePlaceTokens(place, year);
-      const yearList = this._parseYearList(year);
       const initialYear = placeTokens.length
         ? placeTokens[0].year
         : yearList.length
@@ -1626,7 +1653,7 @@
         const pinLabel = useResolvedZh
           ? resolved.name
           : rawTrim || (resolved ? resolved.name : '');
-        this.openGenealogyAt(targetLng, targetLat, pinLabel);
+        this._openGenealogy(targetLng, targetLat, pinLabel);
       } else if (zoom !== undefined && zoom !== null && zoom !== '' && !Number.isNaN(Number(zoom))) {
         const z = Math.max(1, Math.min(8, Number(zoom)));
         const w = 1000 / z;
@@ -1644,7 +1671,50 @@
       });
     }
 
-    _restoreFromQuery() {
+    // Indices of the prefectures that a ?hover= value names. Rules run from strictest to
+    // loosest and the first rule that matches anything decides, so an exact name always wins:
+    // the English name as displayed; the same name ignoring spacing and punctuation
+    // ("Jiangzhou" for "Jiang Zhou"); the name without its administrative suffix ("Yingtian
+    // Prefecture" or "Yingtian Pref." for "Yingtian Fu"); then the Chinese name without its
+    // suffix ("应天" for "应天府"). Toneless pinyin is ambiguous (绛州 and 江州 are both
+    // "Jiang Zhou" in 1102), so several indices can come back; the caller picks by location.
+    _matchPrefectureNames(query, zhTitles) {
+      const q = String(query || '').trim();
+      if (!q) return [];
+      const bare = (s) =>
+        String(s || '')
+          .toLowerCase()
+          .replace(/\s*[（(][^）)]*[）)]\s*$/, '')
+          .trim();
+      const compact = (s) => bare(s).replace(/['’‘`\-_.\s]+/g, '');
+      const stem = (s) =>
+        compact(
+          bare(s).replace(/\s+(?:prefecture|pref\.?|commandery|circuit|province|fu|zhou|jun)$/, '')
+        );
+      const zhStem = (s) => String(s || '').replace(/(?:州|府|郡|道|路)$/, '');
+      const en = zhTitles.map((zh) => (zh ? this._enDict(zh) : ''));
+      const qLower = q.toLowerCase();
+      const qCompact = compact(q);
+      const qStem = stem(q);
+      const qZhStem = zhStem(q);
+      const rules = [
+        (i) => en[i].toLowerCase() === qLower,
+        (i) => qCompact.length >= 2 && compact(en[i]) === qCompact,
+        (i) => qStem.length >= 2 && stem(en[i]) === qStem,
+        (i) => zhStem(zhTitles[i]) === qZhStem,
+      ];
+      for (const matches of rules) {
+        const hits = [];
+        zhTitles.forEach((zh, i) => {
+          if (zh && matches(i)) hits.push(i);
+        });
+        if (hits.length) return hits;
+      }
+      return [];
+    }
+
+    _restoreFromQuery(opts = null) {
+      const skipLinkedYearJump = Boolean(opts && opts.skipLinkedYearJump);
       const q = new URLSearchParams(location.search);
       if (
         q.has('year') ||
@@ -1657,23 +1727,126 @@
         this.lastRenderedSnap = null;
         if (this.grpGhostDiff) this.grpGhostDiff.innerHTML = '';
       }
-      const queryBag = `${q.get('place') || ''} ${q.get('hover') || ''} ${q.get('q') || ''} ${q.get('person') || ''} ${q.get('event') || ''} ${q.get('journey') || ''} ${q.get('year') || ''}`;
-      const needsEn = this.locale === 'en' || /[a-z]/i.test(queryBag);
-      const needsHant = this.locale === 'zh-tw' || /[\u4e00-\u9fff]/.test(queryBag);
-      const afterFullSnapshots = (fn, delayMs = 80) => {
+      // Person/event/journey slugs are ASCII Pinyin keys resolved from lore_core.js;
+      // only place, hover, and quick-search queries need the English dictionary for Latin terms.
+      const enQueryBag = `${q.get('place') || ''} ${q.get('hover') || ''} ${q.get('q') || ''}`;
+      const needsEn = this.locale === 'en' || /[a-z]/i.test(enQueryBag);
+      const rawPlaceQ = q.get('place') || '';
+      const rawYearQ = q.get('year') || '';
+      const rawPersonQ = `${q.get('person') || ''},${q.get('event') || ''},${q.get('journey') || ''}`;
+      const hasUnresolvedCjkPlace =
+        /[\u4e00-\u9fff]/.test(rawPlaceQ) &&
+        (() => {
+          const toks = this._parsePlaceTokens(rawPlaceQ, q.has('year') ? rawYearQ : undefined);
+          return (
+            !toks.length ||
+            toks.some((t) => {
+              const r = this.resolvePlace(t.place, t.year);
+              return !r || (r.name !== t.place && r.modern !== t.place);
+            })
+          );
+        })();
+      const hasUnresolvedCjkYear =
+        /[\u4e00-\u9fff]/.test(rawYearQ) && !this._parseYearList(rawYearQ).length;
+      const hasUnresolvedCjkPerson =
+        /[\u4e00-\u9fff]/.test(rawPersonQ) &&
+        rawPersonQ
+          .split(/[,，]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .some((tok) => {
+            if (!/[\u4e00-\u9fff]/.test(tok)) return false;
+            const p = this._resolvePersonProfile(tok);
+            return !p || p.zh !== tok;
+          });
+      const needsHant =
+        this.locale === 'zh-tw' ||
+        /[\u4e00-\u9fff]/.test(`${q.get('hover') || ''} ${q.get('q') || ''}`) ||
+        hasUnresolvedCjkPlace ||
+        hasUnresolvedCjkYear ||
+        hasUnresolvedCjkPerson;
+      const linkedDynastyKeys = [];
+      const rawPersonParam = q.has('person') && !q.has('event') ? (q.get('person') || '').trim() : '';
+      const hasMultiPerson = /[,，]/.test(rawPersonParam);
+      if (
+        !q.has('q') &&
+        !q.has('polity') &&
+        !q.has('trace') &&
+        !hasMultiPerson &&
+        (!q.has('place') || q.has('year')) &&
+        Array.isArray(this.dynasties)
+      ) {
+        let canUseChunks = true;
+        if (q.has('year')) {
+          const yList = this._parseYearList(q.get('year') || '');
+          if (!yList.length) {
+            canUseChunks = false;
+          } else {
+            for (const y of yList) {
+              const d = this.dynasties[this._findDynastyIndex(y)];
+              if (d && d.key && !linkedDynastyKeys.includes(d.key)) {
+                linkedDynastyKeys.push(d.key);
+              }
+            }
+          }
+        }
+        const singlePersonOrEvent = q.has('event')
+          ? (q.get('event') || '').trim()
+          : rawPersonParam;
+        if (canUseChunks && singlePersonOrEvent) {
+          const prof = this._resolvePersonProfile(singlePersonOrEvent);
+          if (prof && prof.dynastyKey) {
+            if (!linkedDynastyKeys.includes(prof.dynastyKey)) {
+              linkedDynastyKeys.push(prof.dynastyKey);
+            }
+          } else {
+            canUseChunks = false;
+          }
+        }
+        if (!canUseChunks || linkedDynastyKeys.includes('prc')) {
+          linkedDynastyKeys.length = 0;
+        }
+      }
+      const afterFullSnapshots = (fn, delayMs = 0) => {
         const run = () => setTimeout(fn, delayMs);
         const tasks = [];
+        let snapshotsReady = null;
         if (!this._fullSnapshotsLoaded && typeof window !== 'undefined') {
-          tasks.push(this._ensureFullSnapshots());
+          snapshotsReady =
+            linkedDynastyKeys.length > 0 && typeof this._ensureDynastySnapshots === 'function'
+              ? Promise.all(linkedDynastyKeys.map((dk) => this._ensureDynastySnapshots(dk)))
+              : this._ensureFullSnapshots();
         }
+        if (snapshotsReady) tasks.push(snapshotsReady);
         if (!this._isLoreDetailLoaded() && typeof window !== 'undefined') {
-          tasks.push(this._ensureLoreDetail());
+          // A plain ?year= link shows nothing from the lore bundle: let the borders download first.
+          const bordersFirst =
+            snapshotsReady &&
+            this._deferredLoadsHeld &&
+            !['q', 'person', 'event', 'journey', 'trace', 'hover', 'place', 'lng'].some((k) => q.has(k));
+          tasks.push(bordersFirst ? snapshotsReady.then(() => this._ensureLoreDetail()) : this._ensureLoreDetail());
         }
         if (needsEn && typeof window !== 'undefined' && !this._hasEnDict()) {
           tasks.push(this._ensureEnglishLocale());
         }
         if (needsHant && typeof window !== 'undefined' && !this._hasZhHant()) {
           tasks.push(this._ensureZhHant());
+        }
+        if (
+          typeof window !== 'undefined' &&
+          typeof this._isPersonLoaded === 'function' &&
+          !this._isPersonLoaded() &&
+          (q.has('person') || q.has('event') || q.has('journey') || q.has('q'))
+        ) {
+          tasks.push(this._ensurePerson());
+        }
+        if (
+          typeof window !== 'undefined' &&
+          typeof this._isGenealogyLoaded === 'function' &&
+          !this._isGenealogyLoaded() &&
+          q.has('trace')
+        ) {
+          tasks.push(this._ensureGenealogy());
         }
         if (!tasks.length) {
           run();
@@ -1723,7 +1896,9 @@
           const rawYr = q.get('year') || '';
           const yList = this._parseYearList(rawYr);
           if (yList.length) {
-            this.jumpToYear(yList[0]);
+            if (!skipLinkedYearJump || yList[0] !== this.year) {
+              this.jumpToYear(yList[0]);
+            }
           } else if (/[\u4e00-\u9fff]/.test(rawYr) && !this._hasZhHant()) {
             this._ensureZhHant().then(() => {
               const retryList = this._parseYearList(rawYr);
@@ -1733,8 +1908,8 @@
         }
         if (traceParts) {
           afterFullSnapshots(() => {
-            this.openGenealogyAt(traceParts[0], traceParts[1]);
-          }, 80);
+            this._openGenealogy(traceParts[0], traceParts[1]);
+          });
         }
         if (q.has('zoom') || q.has('center')) {
           const z = Math.max(1, Math.min(8, Number(q.get('zoom')) || this.camera.zoom));
@@ -1795,32 +1970,44 @@
             if (this.grpPrefectures && this.grpPrefectures.classList) {
               this.grpPrefectures.classList.remove('is-hidden');
             }
+            if (this.grpRegionLabels && this.grpRegionLabels.classList) {
+              this.grpRegionLabels.classList.remove('is-hidden');
+            }
             this._materializeDeferredPrefectures();
             this._rescaleSvgTypography();
           }
-          let el = this.grpPrefectures.querySelector(
-            `.prefecture-shape[data-pref-title="${CSS.escape(targetPref)}"]`
+          let matches = Array.from(
+            this.grpPrefectures.querySelectorAll(
+              `.prefecture-shape[data-pref-title="${CSS.escape(targetPref)}"]`
+            )
           );
-          if (!el && targetPref) {
-            const fold = (s) =>
-              String(s || '')
-                .toLowerCase()
-                .replace(/\s+(?:prefecture|commandery|circuit|province|fu|zhou|jun)$/i, '')
-                .replace(/['’‘`\-_.\s]+/g, '');
-            const qFold = fold(targetPref);
+          if (!matches.length && targetPref) {
             const shapes = Array.from(this.grpPrefectures.querySelectorAll('.prefecture-shape'));
-            el =
-              shapes.find((node) => {
-                const zh = node.dataset && node.dataset.prefTitle;
-                if (!zh) return false;
-                const en = this._enDict(zh);
-                return (
-                  en.toLowerCase() === targetPref.trim().toLowerCase() ||
-                  (qFold.length >= 2 && fold(en) === qFold) ||
-                  zh.replace(/(?:州|府|郡|道|路)$/, '') ===
-                    targetPref.trim().replace(/(?:州|府|郡|道|路)$/, '')
-                );
-              }) || null;
+            matches = this._matchPrefectureNames(
+              targetPref,
+              shapes.map((node) => (node.dataset && node.dataset.prefTitle) || '')
+            ).map((i) => shapes[i]);
+          }
+          let el = matches[0] || null;
+          if (matches.length > 1) {
+            // Same name more than once in this year: take the one nearest the linked place.
+            const spot = q.has('place')
+              ? this.resolvePlace((q.get('place') || '').split(/[,，]/)[0], this.year)
+              : q.has('lng') && q.has('lat')
+                ? { lng: Number(q.get('lng')), lat: Number(q.get('lat')) }
+                : null;
+            if (spot && Number.isFinite(spot.lng) && Number.isFinite(spot.lat)) {
+              const [sx, sy] = this.projector.toScreen(spot.lng, spot.lat);
+              let bestDist = Infinity;
+              for (const node of matches) {
+                const box = node.getBBox();
+                const dist = Math.hypot(box.x + box.width / 2 - sx, box.y + box.height / 2 - sy);
+                if (dist < bestDist) {
+                  bestDist = dist;
+                  el = node;
+                }
+              }
+            }
           }
           if (el) {
             this._setHoveredPrefecture(el);
@@ -1873,8 +2060,8 @@
         const evIdx = q.has('stop') ? Number(q.get('stop')) : -1;
         if (rawP) {
           afterFullSnapshots(() => {
-            this.openPersonChronicle(rawP, Number.isNaN(evIdx) ? -1 : evIdx);
-          }, 80);
+            this._openPerson(rawP, Number.isNaN(evIdx) ? -1 : evIdx);
+          });
         }
       }
       if (q.has('event')) {
@@ -1882,8 +2069,8 @@
         const evIdx = q.has('stop') ? Number(q.get('stop')) : -1;
         if (rawEv) {
           afterFullSnapshots(() => {
-            this.openPersonChronicle(rawEv, Number.isNaN(evIdx) ? -1 : evIdx);
-          }, 80);
+            this._openPerson(rawEv, Number.isNaN(evIdx) ? -1 : evIdx);
+          });
         }
       }
       if (q.has('journey')) {
@@ -1891,13 +2078,13 @@
         const stopIdx = q.has('stop') ? Number(q.get('stop')) : -1;
         if (jKey) {
           afterFullSnapshots(() => {
-            this.openJourneyAsPerson(jKey, Number.isNaN(stopIdx) ? -1 : stopIdx);
-          }, 80);
+            this._openJourney(jKey, Number.isNaN(stopIdx) ? -1 : stopIdx);
+          });
         }
       }
       if (q.has('polity')) {
         const pKey = (q.get('polity') || '').trim();
-        if (pKey) afterFullSnapshots(() => this.openPolityByKey(pKey), 80);
+        if (pKey) afterFullSnapshots(() => this.openPolityByKey(pKey));
       }
       if (q.has('layers')) {
         setTimeout(() => {
@@ -1967,6 +2154,14 @@
             applyOptionalLang(args.lang);
             await this._ensureFullSnapshots();
             await this._ensureLoreDetail();
+            if (typeof this._ensureGenealogy === 'function') await this._ensureGenealogy();
+            if (
+              args.place &&
+              /[,;，；\n\t]|->|→/.test(String(args.place)) &&
+              typeof this._ensurePerson === 'function'
+            ) {
+              await this._ensurePerson();
+            }
             if (this.locale === 'en') await this._ensureEnglishLocale();
             if (this.locale === 'zh-tw' || !this._hasZhHant()) await this._ensureZhHant();
             return this.locate({
@@ -2012,6 +2207,8 @@
             applyOptionalLang(args.lang);
             await this._ensureFullSnapshots();
             await this._ensureLoreDetail();
+            if (typeof this._ensureGenealogy === 'function') await this._ensureGenealogy();
+            if (args.person && typeof this._ensurePerson === 'function') await this._ensurePerson();
             if (this.locale === 'en') await this._ensureEnglishLocale();
             if (this.locale === 'zh-tw' || !this._hasZhHant()) await this._ensureZhHant();
             return this.inspect({
@@ -2050,10 +2247,11 @@
             applyOptionalLang(args.lang);
             await this._ensureFullSnapshots();
             await this._ensureLoreDetail();
+            if (typeof this._ensurePerson === 'function') await this._ensurePerson();
             if (this.locale === 'en') await this._ensureEnglishLocale();
             if (this.locale === 'zh-tw' || !this._hasZhHant()) await this._ensureZhHant();
             const stopIdx = typeof args.stop === 'number' ? args.stop : -1;
-            this.openPersonChronicle(args.person, stopIdx);
+            this._openPerson(args.person, stopIdx);
             return this.inspect({
               person: args.person,
               stop: stopIdx >= 0 ? stopIdx : undefined,
@@ -2083,6 +2281,15 @@
   const readyCtrl = window.HistoricalAtlasController;
   if (readyCtrl && typeof readyCtrl._extendPrototype === 'function') {
     install(readyCtrl);
+    if (
+      typeof document !== 'undefined' &&
+      document &&
+      typeof document.getElementById === 'function' &&
+      document.getElementById('atlas-svg') &&
+      typeof readyCtrl._bootOnce === 'function'
+    ) {
+      setTimeout(readyCtrl._bootOnce, 0);
+    }
   } else {
     (window.__ATLAS_MIXINS = window.__ATLAS_MIXINS || []).push(install);
   }

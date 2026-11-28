@@ -168,11 +168,13 @@ async function runTraceGenealogySuite(ctx) {
   const controlStripMatch = indexHtml.match(/<div class="control-strip"[\s\S]*?<\/div>\s*<div id="layers-popover"/);
   assert(
     controlStripMatch &&
-      !controlStripMatch[0].includes('id="act-challenge"') &&
+      controlStripMatch[0].includes('id="act-challenge"') &&
+      controlStripMatch[0].indexOf('id="act-challenge"') <
+        controlStripMatch[0].indexOf('id="act-layers-menu"') &&
       !controlStripMatch[0].includes('id="act-journey-menu"') &&
       !indexHtml.includes('id="journey-popover"') &&
-      appCode.includes('sr-quiz-link'),
-    '.control-strip must stay minimal without #act-journey-menu or #act-challenge, and Quiz must mount cleanly in the search box dropdown'
+      !appCode.includes('sr-quiz-link'),
+    '.control-strip must include #act-challenge before #act-layers-menu without #act-journey-menu, and blank search dropdown must not duplicate .sr-quiz-link'
   );
   assert(
     indexHtml.includes('id="scale-label-text">500 km</div>') &&
@@ -335,6 +337,25 @@ async function runTraceGenealogySuite(ctx) {
       mockLoreEl.innerHTML.includes('雄关形胜'),
     `Expected #genealogy-lore at Hangu Pass to render Strategic Pass banner, got ${mockLoreEl.innerHTML}`
   );
+  // A site with one entry per name (江宁 → 天京 → 江宁, 承天府 → 台湾府) shows the entry on the map that year.
+  const prevYearGen = ctrl.year;
+  const prevDynastyIdxGen = ctrl.dynastyIdx;
+  for (const [yr, lng, lat, shown, hidden] of [
+    [1860, 118.801, 32.061, '邻近古城：天京（即此地）', '邻近古城：江宁'],
+    [1870, 118.801, 32.061, '1864 年湘军攻克天京复置', '1853 年太平军攻占改称天京'],
+    [1670, 120.211, 23.001, '邻近古城：承天府（即此地）', '台湾府（即此地）'],
+  ]) {
+    ctrl.year = yr;
+    ctrl.dynastyIdx = ctrl._findDynastyIndex(yr);
+    ctrl.openGenealogyAt(lng, lat, null, { fromYearSync: true });
+    const yearRowHtml = mockTimelineItems[ctrl.dynastyIdx].innerHTML;
+    assert(
+      yearRowHtml.includes(shown) && !yearRowHtml.includes(hidden),
+      `Expected the ${yr} row at ${lng},${lat} to show ${shown} and not ${hidden}, got ${yearRowHtml}`
+    );
+  }
+  ctrl.year = prevYearGen;
+  ctrl.dynastyIdx = prevDynastyIdxGen;
   const prevLocaleGen = ctrl.locale;
   ctrl.locale = 'en';
   const genSampleSettlements = FAST_MODE
@@ -500,17 +521,76 @@ async function runTraceGenealogySuite(ctx) {
     mockSeoNav.dataset.locale === 'en' &&
       mockSeoNav.innerHTML.includes('Warring States Historical Map') &&
       mockSeoNav.innerHTML.includes("People's Republic of China Historical Map") &&
-      !/[\u4e00-\u9fff]/.test(mockSeoNav.innerHTML),
-    'In English mode, _syncSeoDirectoryLocale() must translate all 18 dynasty entries with zero remaining CJK characters'
+      !/[\u4e00-\u9fff]/.test(mockSeoNav.innerHTML) &&
+      !mockSeoNav.innerHTML.includes('undefined'),
+    'In English mode, _syncSeoDirectoryLocale() must translate all 18 dynasty entries with zero remaining CJK characters or undefined strings'
   );
   ctrl.locale = 'zh';
   ctrl._syncSeoDirectoryLocale();
   assert.strictEqual(mockSeoNav.innerHTML, '<h2>江山时序</h2>', '_syncSeoDirectoryLocale() must restore Chinese HTML when switching back to zh');
+
+  // Cold-boot regression (#410): _syncSeoDirectoryLocale before lore_detail.js loads must not emit "undefined",
+  // and _ensureLoreDetail() must automatically re-hydrate all 20 pass descriptions once loaded.
+  {
+    const passes = ctrl.constructor.STRATEGIC_PASSES;
+    const savedSentinel = sandbox.window.ATLAS_LORE_DETAIL_LOADED;
+    const savedLandmarks = sandbox.window.ATLAS_LORE_DATA.PLACE_LANDMARK_EVENTS;
+    const savedLoaded = ctrl._loreDetailLoaded;
+    const savedPromise = ctrl._loreDetailPromise;
+    const savedLoadOnce = ctrl._loadScriptOnce;
+    const savedChokes = passes.map((p) => p.chokepointEn);
+    try {
+      sandbox.window.ATLAS_LORE_DETAIL_LOADED = false;
+      delete sandbox.window.ATLAS_LORE_DATA.PLACE_LANDMARK_EVENTS;
+      ctrl._loreDetailLoaded = false;
+      ctrl._loreDetailPromise = null;
+      passes.forEach((p) => {
+        delete p.chokepointEn;
+      });
+      ctrl.locale = 'en';
+      ctrl._syncSeoDirectoryLocale();
+      assert(
+        mockSeoNav.dataset.locale === 'en' &&
+          mockSeoNav.dataset.enDetail === '0' &&
+          !mockSeoNav.innerHTML.includes('undefined'),
+        'Before lore_detail.js loads, English SEO directory must render without literal "undefined" and mark enDetail=0'
+      );
+      ctrl._loadScriptOnce = () => ({
+        then(cb) {
+          sandbox.window.ATLAS_LORE_DATA.PLACE_LANDMARK_EVENTS = savedLandmarks;
+          passes.forEach((p, idx) => {
+            p.chokepointEn = savedChokes[idx];
+          });
+          sandbox.window.ATLAS_LORE_DETAIL_LOADED = true;
+          return Promise.resolve(cb());
+        },
+      });
+      ctrl._ensureLoreDetail();
+      assert(
+        mockSeoNav.dataset.enDetail === '1' &&
+          !mockSeoNav.innerHTML.includes('undefined') &&
+          mockSeoNav.innerHTML.includes(savedChokes[0]) &&
+          mockSeoNav.innerHTML.includes(savedChokes[savedChokes.length - 1]),
+        'Resolving _ensureLoreDetail() in English mode must re-sync #seo-atlas-directory with all 20 chokepointEn descriptions'
+      );
+    } finally {
+      passes.forEach((p, idx) => {
+        p.chokepointEn = savedChokes[idx];
+      });
+      sandbox.window.ATLAS_LORE_DETAIL_LOADED = savedSentinel;
+      sandbox.window.ATLAS_LORE_DATA.PLACE_LANDMARK_EVENTS = savedLandmarks;
+      ctrl._loreDetailLoaded = savedLoaded;
+      ctrl._loreDetailPromise = savedPromise;
+      ctrl._loadScriptOnce = savedLoadOnce;
+      ctrl.locale = 'zh';
+      ctrl._syncSeoDirectoryLocale();
+    }
+  }
   ctrl._clearQuickSearchInput();
   assert.strictEqual(mockSearchInp.value, '', '_clearQuickSearchInput() must clear #inp-map-search value');
   ctrl._id = origId23e;
 
-  // 23f. Verify Dali (大理, 937–1253 CE), Nanzhao (南诏, 649–936 CE), and unified Tubo (吐蕃, 618–877 CE) vs fragmented Tibetan polities (吐蕃诸部, 880–1246 CE)
+  // 23f. Verify Dali (大理, 937–1253 CE), Nanzhao (南诏, 649–936 CE), and unified Tubo (吐蕃, 618–847 CE) vs fragmented Tibetan polities (吐蕃诸部, 848–1246 CE)
   if (!FAST_MODE) {
   const daliSnapKeys = [
     's_wudai_c0',
@@ -532,11 +612,13 @@ async function runTraceGenealogySuite(ctx) {
     's_beisong_b2',
     's_beisong_c',
     's_beisong_d',
+    's_nansong_1127',
     's_nansong_a0',
     's_nansong_a',
     's_nansong_b0',
     's_nansong_c',
     's_nansong_d',
+    's_nansong_e0',
     's_nansong_e',
   ];
   for (const sk of daliSnapKeys) {
@@ -559,7 +641,7 @@ async function runTraceGenealogySuite(ctx) {
     );
   }
   const tangSnapKeys = Object.keys(snapshots).filter((k) => k.startsWith('s_tang'));
-  assert(tangSnapKeys.length === 28, `Expected 28 s_tang* snapshots, found ${tangSnapKeys.length}`);
+  assert(tangSnapKeys.length === 31, `Expected 31 s_tang* snapshots, found ${tangSnapKeys.length}`);
   // Issue #267. Tang northeast: 平壤 is 安东's seat until 676, never 新罗's before 702;
   // 震国 (698–713) is renamed 渤海 only from 713; 安西 / 北庭 hold oases, not the desert, in 764–790;
   // the Four Garrisons fall to 吐蕃 in 670–679 and 686–692, when 安西 falls back to 西州.
@@ -620,7 +702,7 @@ async function runTraceGenealogySuite(ctx) {
       assert.strictEqual(ownerAt(sk, TENGCHONG), dali, `${sk}: 腾冲 must belong to ${dali}`);
     }
     // 唐 621–738: no 南诏 yet (六诏 + 唐 羁縻 in 滇东); 南诏 from 738.
-    for (const sk of ['s_tang_a0', 's_tang_a', 's_tang_wz1', 's_tang_a5y']) {
+    for (const sk of ['s_tang_a0', 's_tang_a', 's_tang_wz1', 's_tang_a5y', 's_tang_726']) {
       assert(!(snapshots[sk].polities || []).some((p) => p.title === '南诏'), `${sk}: 南诏 must not exist before 738`);
       assert.strictEqual(ownerAt(sk, [100.23, 25.6]), '六诏', `${sk}: 洱海 must belong to 六诏 before 738`);
       assert(['唐', '武周'].includes(ownerAt(sk, [102.71, 25.04])), `${sk}: 昆州 (昆明) must belong to 唐 / 武周 before 738`);
@@ -637,7 +719,7 @@ async function runTraceGenealogySuite(ctx) {
       assert.strictEqual(ownerAt(sk, [102.26, 27.9]), who, `${sk}: 嶲州 (西昌) must belong to ${who}`);
     }
     // 1351–1388: northern 越南 is 大越 / 安南, not blank.
-    for (const sk of ['s_yuan_b', 's_yuan_c', 's_ming_0a', 's_ming_0c', 's_ming_0d']) {
+    for (const sk of ['s_yuan_1351', 's_yuan_b', 's_yuan_c', 's_ming_0a', 's_ming_0c', 's_ming_0d']) {
       assert(ownerAt(sk, [104.5, 22.1]) || (snapshots[sk].polities || []).some((q) => q.role === 'neighbor' && pointInShape(104.5, 22.1, q.shape)), `${sk}: 104.5,22.1 must not be blank`);
     }
     // 东汉–隋: 叶榆 (大理) and 不韦 (保山) are Han counties; 永昌郡 (69 CE) adds 腾冲 for 73–347;
@@ -659,12 +741,12 @@ async function runTraceGenealogySuite(ctx) {
       assert.strictEqual(ownerAt(sk, TENGCHONG), main, `${sk}: 腾冲 must belong to ${main}`);
     }
   }
-  const unifiedTuboSnapKeys = tangSnapKeys.filter((k) => k !== 's_tang_d1' && k !== 's_tang_d2');
+  const unifiedTuboSnapKeys = tangSnapKeys.filter((k) => k !== 's_tang_c' && k !== 's_tang_d1' && k !== 's_tang_d2');
   for (const sk of unifiedTuboSnapKeys) {
     const tuboPol = (snapshots[sk].polities || []).find((p) => p.title === '吐蕃');
     assert(
       tuboPol && tuboPol.role === 'rival' && tuboPol.tint === '#a8583b',
-      `${sk} must model unified 吐蕃 (618–877 CE) as role="rival" with tint="#a8583b"`
+      `${sk} must model unified 吐蕃 (618–847 CE) as role="rival" with tint="#a8583b"`
     );
     assert(
       pointInShape(91.111, 29.651, tuboPol.shape),
@@ -672,6 +754,7 @@ async function runTraceGenealogySuite(ctx) {
     );
   }
   const fragmentedTuboSnapKeys = [
+    's_tang_c',
     's_tang_d1',
     's_tang_d2',
     's_wudai_a',
@@ -684,12 +767,12 @@ async function runTraceGenealogySuite(ctx) {
     const fragPol = (snapshots[sk].polities || []).find((p) => p.title === '吐蕃诸部');
     assert(
       fragPol && fragPol.role === 'neighbor' && !fragPol.tint,
-      `${sk} must model post-877 fragmented Tibet as uncolored 吐蕃诸部 (role="neighbor", tint=null)`
+      `${sk} must model post-847 fragmented Tibet as uncolored 吐蕃诸部 (role="neighbor", tint=null)`
     );
   }
   // 南诏 exists from 738 (before that: 六诏 plus 唐 羁縻 in 滇东; 618–621 爨 · 六诏).
-  const preNanzhao = new Set(['s_tang_0', 's_tang_a0', 's_tang_a1', 's_tang_a1b', 's_tang_a2', 's_tang_a2b', 's_tang_a3', 's_tang_a3b', 's_tang_a4', 's_tang_a4b',
-    's_tang_a6', 's_tang_a', 's_tang_a7', 's_tang_wz0', 's_tang_wz1', 's_tang_wz1b', 's_tang_wz2', 's_tang_a5z', 's_tang_a5y']);
+  const preNanzhao = new Set(['s_tang_0', 's_tang_0b', 's_tang_a0', 's_tang_a1', 's_tang_a1b', 's_tang_a2', 's_tang_a2b', 's_tang_a3', 's_tang_a3b', 's_tang_a4', 's_tang_a4b',
+    's_tang_a6', 's_tang_a', 's_tang_a7', 's_tang_wz0', 's_tang_wz1', 's_tang_wz1b', 's_tang_wz2', 's_tang_a5z', 's_tang_a5y', 's_tang_726']);
   const nzSnapKeys = tangSnapKeys.filter((k) => !preNanzhao.has(k));
   assert.strictEqual(nzSnapKeys.length, tangSnapKeys.length - preNanzhao.size, 'every pre-738 Tang snapshot key must exist');
   for (const sk of nzSnapKeys) {
@@ -859,7 +942,7 @@ async function runTraceGenealogySuite(ctx) {
     '印度',
     '不丹',
     '尼泊尔',
-    '克什米尔·拉达克',
+    '克什米尔 · 拉达克',
     '莫卧儿帝国',
     '锡克（拉合尔）',
     '阿富汗',
@@ -1188,10 +1271,11 @@ async function runTraceGenealogySuite(ctx) {
   // 23p. Verify Republic of China Warlord Era (1916–1928) multi-faction snapshots (s_roc_a0, s_roc_w1..w4, s_roc_a)
   for (const [rk, expectedTitles] of [
     ['s_roc_a0', ['中华民国', '外蒙古（自治/苏控）']],
-    ['s_roc_w1', ['北洋政府 · 皖系（段祺瑞）', '直系（冯国璋 · 曹锟）', '奉系（张作霖）', '护法军政府 · 西南各系', '晋系（阎锡山）', '西北诸马（甘宁青）', '新疆（杨增新）']],
-    ['s_roc_w2', ['北洋政府 · 直系（曹锟 · 吴佩孚）', '奉系（张作霖）', '皖系（卢永祥 · 浙江）', '广州政府（孙中山）', '西南川滇黔桂各系', '晋系（阎锡山）', '西北诸马（甘宁青）', '新疆（杨增新）']],
-    ['s_roc_w3', ['北洋政府 · 奉系（张作霖）', '五省联军（孙传芳）', '直系（吴佩孚）', '西北国民军（冯玉祥）', '广州国民政府（两广统一）', '川滇黔军阀（刘湘 · 唐继尧）', '晋系（阎锡山）', '新疆（杨增新）']],
-    ['s_roc_w4', ['国民政府（北伐军与冯阎集团）', '安国军政府 · 奉系（张作霖）', '新疆（杨增新）']],
+    ['s_roc_w1', ['北洋政府 · 皖系（段祺瑞）', '直系（冯国璋 · 曹锟）', '奉系（张作霖）', '护法军政府 · 西南各系', '晋系（阎锡山）', '西北诸马', '新疆（杨增新）']],
+    ['s_roc_w2', ['北洋政府 · 直系（曹锟 · 吴佩孚）', '奉系（张作霖）', '皖系（卢永祥）', '广州政府（孙中山）', '西南川滇黔桂各系', '晋系（阎锡山）', '西北诸马', '新疆（杨增新）']],
+    ['s_roc_w3', ['北洋政府 · 奉系（张作霖）', '五省联军（孙传芳）', '直系（吴佩孚）', '西北国民军（冯玉祥）', '广州国民政府', '川滇黔军阀（刘湘 · 唐继尧）', '晋系（阎锡山）', '新疆（杨增新）']],
+    ['s_roc_w3b', ['北洋政府 · 奉系（张作霖）', '国民政府', '五省联军（孙传芳）', '直系（吴佩孚）', '西北国民军（冯玉祥）', '川滇黔军阀（刘湘 · 唐继尧）', '晋系（阎锡山）', '新疆（杨增新）']],
+    ['s_roc_w4', ['国民政府', '安国军政府 · 奉系（张作霖）', '新疆（杨增新）']],
   ]) {
     const rs = snapshots[rk];
     assert(rs, `Missing ROC warlord snapshot ${rk}`);
@@ -1450,6 +1534,34 @@ async function runTraceGenealogySuite(ctx) {
       zhaoEvs.filter((e) => e.year === 960).length === 1 &&
         zhaoEvs.filter((e) => e.year === 961).length === 1,
       `Expected Zhao Kuangyin to have 1 event in 960 (Chenqiao) and 1 in 961 (Cup of Wine), got ${JSON.stringify(zhaoEvs.map((e) => e.year))}`
+    );
+    const gaoProfile = loreData.PERSON_PROFILES.find((p) => p.key === 'gaohuan');
+    const ywtProfile = loreData.PERSON_PROFILES.find((p) => p.key === 'yuwentai');
+    const gaoEvs = ctrl._collectPersonEvents(gaoProfile);
+    const gao534 = gaoEvs.find((e) => e.year === 534);
+    assert(
+      gaoEvs.length === 6 &&
+        gao534 &&
+        gao534.siteZh === '邺' &&
+        Math.hypot(gao534.coord[0] - 114.391, gao534.coord[1] - 36.101) < 0.05,
+      `Expected Gao Huan to collect 6 events with 534 CE split to Ye (邺), got ${JSON.stringify(gao534 && { siteZh: gao534.siteZh, coord: gao534.coord })}`
+    );
+    const ywtEvs = ctrl._collectPersonEvents(ywtProfile);
+    const ywtGaoState = ctrl._buildPersonTracksAndEvents([ywtProfile, gaoProfile]);
+    assert(
+      ywtEvs.length === 5 && ywtGaoState && ywtGaoState.sameTimeCount >= 2,
+      `Expected Yuwen Tai (5 stops) x Gao Huan to merge >= 2 contemporaneous encounters, got ${ywtEvs.length} stops / ${ywtGaoState && ywtGaoState.sameTimeCount} encounters`
+    );
+    const sunCeEvs = ctrl._collectPersonEvents(
+      loreData.PERSON_PROFILES.find((p) => p.key === 'sunce')
+    );
+    assert(
+      sunCeEvs.length === 4 &&
+        sunCeEvs[0].year === 195 &&
+        sunCeEvs[0].siteZh.includes('历阳') &&
+        sunCeEvs[1].year === 195 &&
+        sunCeEvs[1].siteZh.includes('曲阿'),
+      `Expected Sun Ce 195 CE events ordered (Liyang -> Qu'a), got ${JSON.stringify(sunCeEvs.map((e) => `${e.year}:${e.siteZh}`))}`
     );
   }
 
@@ -1754,6 +1866,23 @@ async function runTraceGenealogySuite(ctx) {
           `Expected clean English text & site mentioning "${enName}" on ${pKey}:${st.year}, got "${st.siteEn} -> ${st.textEn}"`
         );
       }
+    }
+
+    // 36. Historical homonym guard: Northern/Southern Song 南京应天府 (Shangqiu) must not match Jiangsu Nanjing
+    for (const dynKey of ['beisong', 'nansong']) {
+      const d = dynasties.find((item) => item.key === dynKey);
+      const njNear = ctrl._findNearestSettlement(d.settlements, 118.801, 32.061, 32);
+      const njEvs = ctrl._collectPlaceEventsForDynasty(d, 118.801, 32.061, njNear);
+      assert(
+        !njEvs.some((e) => (e.milestone && e.milestone.site || '').includes('南京应天府')),
+        `Jiangsu Nanjing (${dynKey}) must not include Shangqiu 南京应天府 events, got ${JSON.stringify(njEvs.map((e) => e.text))}`
+      );
+      const sqNear = ctrl._findNearestSettlement(d.settlements, 115.651, 34.411, 32);
+      const sqEvs = ctrl._collectPlaceEventsForDynasty(d, 115.651, 34.411, sqNear);
+      assert(
+        sqEvs.some((e) => (e.milestone && e.milestone.site || '').includes('南京应天府')),
+        `Shangqiu (${dynKey}) must retain its 南京应天府 event`
+      );
     }
   }
 
